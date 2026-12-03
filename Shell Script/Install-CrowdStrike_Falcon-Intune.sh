@@ -158,7 +158,9 @@ json_value() {
     local json_path="$2"
     local description="$3"
 
-    if ! "${PLUTIL}" -lint "${response_file}" >/dev/null 2>&1; then
+    # `plutil -lint` checks plist formats and rejects ordinary JSON. Convert
+    # to XML with output discarded to validate the JSON response instead.
+    if ! "${PLUTIL}" -convert xml1 -o /dev/null "${response_file}" >/dev/null 2>&1; then
         fail "${description}: CrowdStrike returned an invalid JSON response." 10
     fi
     if ! JSON_VALUE="$("${PLUTIL}" -extract "${json_path}" raw -o - "${response_file}" 2>/dev/null)" || [[ -z "${JSON_VALUE}" ]]; then
