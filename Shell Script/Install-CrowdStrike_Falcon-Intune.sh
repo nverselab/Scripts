@@ -10,8 +10,15 @@ CLIENT_ID="REPLACE_WITH_CROWDSTRIKE_CLIENT_ID"
 CLIENT_SECRET="REPLACE_WITH_CROWDSTRIKE_CLIENT_SECRET"
 BASE_URL="https://api.us-2.crowdstrike.com"
 
+# Set to "true" to uninstall Falcon instead of installing it.
+UNINSTALL_MODE="false"
+
 # Optional CrowdStrike sensor installation token. Leave empty when not required.
 CS_INSTALL_TOKEN=""
+
+# Required only when Falcon uninstall protection is enabled for the device.
+# Do not write this value to logs or diagnostic output.
+CS_MAINTENANCE_TOKEN=""
 
 # Persistent diagnostics are kept locally for Intune support investigations.
 # The script also writes a short error message to stdout/stderr and exits
@@ -20,8 +27,8 @@ LOG_DIR="/Library/Logs/Intune/FalconSensor"
 LOG_FILE="${LOG_DIR}/install.log"
 ERROR_CACHE="${LOG_DIR}/last-error.txt"
 
-# Use a restrictive umask because temporary files can contain API credentials
-# or access tokens. The temporary directory is removed on every exit path.
+# Use a restrictive umask for temporary files containing credentials or API
+# responses. Log files are explicitly made readable by all users below.
 umask 077
 WORK_DIR=""
 
@@ -48,8 +55,11 @@ cache_error() {
     # Replace the cached message atomically so it is never left partially
     # written if the process is interrupted.
     if /usr/bin/printf '%s\n' "${message}" > "${temporary_error}"; then
-        /bin/chmod 600 "${temporary_error}" 2>/dev/null
-        /bin/mv -f "${temporary_error}" "${ERROR_CACHE}" 2>/dev/null
+        if /bin/chmod 644 "${temporary_error}" 2>/dev/null &&
+            /bin/mv -f "${temporary_error}" "${ERROR_CACHE}" 2>/dev/null; then
+            return
+        fi
+        log_message "WARN" "Could not update the cached error report."
     fi
 }
 
@@ -69,9 +79,11 @@ if [[ "${EUID}" -ne 0 ]]; then
     exit 1
 fi
 
-# Create a private directory for local logs and ensure stale error state is
-# removed only after the current run has established that it can log.
-if ! /bin/mkdir -p "${LOG_DIR}" || ! /bin/chmod 700 "${LOG_DIR}"; then
+# Create the log directory and its parent. These contain no credentials or API
+# responses, so make them traversable/readable by all users for support access.
+if ! /bin/mkdir -p "${LOG_DIR}" ||
+    ! /bin/chmod 755 "/Library/Logs/Intune" ||
+    ! /bin/chmod 755 "${LOG_DIR}"; then
     /usr/bin/printf 'ERROR: Could not create the Falcon installer log directory.\n' >&2
     exit 1
 fi
@@ -79,10 +91,68 @@ fi
     /usr/bin/printf 'ERROR: Could not create the Falcon installer log file.\n' >&2
     exit 1
 }
-/bin/chmod 600 "${LOG_FILE}" || {
+/bin/chmod 644 "${LOG_FILE}" || {
     /usr/bin/printf 'ERROR: Could not secure the Falcon installer log file.\n' >&2
     exit 1
 }
+
+# Keep the Falcon executable path available for either installation mode.
+FALCONCTL="/Applications/Falcon.app/Contents/Resources/falconctl"
+
+# Accept only explicit boolean values so a typo cannot unexpectedly select
+# installation when the operator intended to uninstall (or vice versa).
+case "${UNINSTALL_MODE}" in
+    true|false) ;;
+    *) fail "UNINSTALL_MODE must be set to either true or false." 1 ;;
+esac
+
+# In uninstall mode, use Falcon's own uninstaller and remove only this script's
+# known log files and directories. Never recursively delete unrelated paths.
+if [[ "${UNINSTALL_MODE}" == "true" ]]; then
+    if [[ -x "${FALCONCTL}" ]]; then
+        log_message "INFO" "Starting CrowdStrike Falcon sensor uninstall."
+
+        if [[ -n "${CS_MAINTENANCE_TOKEN}" ]]; then
+            if ! "${FALCONCTL}" uninstall --maintenance-token "${CS_MAINTENANCE_TOKEN}" >/dev/null 2>&1; then
+                fail "CrowdStrike Falcon uninstall failed; verify the maintenance token and device uninstall policy." 30
+            fi
+        else
+            if ! "${FALCONCTL}" uninstall >/dev/null 2>&1; then
+                fail "CrowdStrike Falcon uninstall failed; if uninstall protection is enabled, configure a maintenance token." 30
+            fi
+        fi
+
+        # Allow the vendor uninstaller a short period to remove its application
+        # bundle before reporting success.
+        uninstall_attempt=0
+        while [[ -x "${FALCONCTL}" && "${uninstall_attempt}" -lt 15 ]]; do
+            /bin/sleep 2
+            uninstall_attempt=$((uninstall_attempt + 1))
+        done
+        if [[ -x "${FALCONCTL}" ]]; then
+            fail "Falcon uninstall command returned, but the sensor executable is still present." 30
+        fi
+        log_message "INFO" "CrowdStrike Falcon sensor uninstall completed."
+    else
+        log_message "INFO" "Falcon sensor executable was not present; no sensor uninstall was needed."
+    fi
+
+    # Remove this script's known persistent diagnostics. Keep any unexpected
+    # files untouched and report if they prevent removal of the app log folder.
+    if ! /bin/rm -f "${LOG_FILE}" "${ERROR_CACHE}" "${ERROR_CACHE}.tmp"; then
+        /usr/bin/printf 'ERROR: Falcon was uninstalled, but its script log files could not be removed.\n' >&2
+        exit 31
+    fi
+    if ! /bin/rmdir "${LOG_DIR}" 2>/dev/null; then
+        /usr/bin/printf 'ERROR: Falcon was uninstalled, but the script log directory is not empty and was retained.\n' >&2
+        exit 31
+    fi
+    # The parent is shared; remove it only if empty, and never remove its
+    # contents or any unrelated log data.
+    /bin/rmdir "/Library/Logs/Intune" 2>/dev/null || true
+    /usr/bin/printf 'SUCCESS: CrowdStrike Falcon was uninstalled and script-generated logs were purged.\n'
+    exit 0
+fi
 
 # Validate all configuration before making network requests. Do not include
 # either credential value in validation messages or logs.
@@ -99,7 +169,6 @@ fi
 # Resolve tool paths explicitly because Intune's launch environment is minimal.
 CURL="/usr/bin/curl"
 PLUTIL="/usr/bin/plutil"
-FALCONCTL="/Applications/Falcon.app/Contents/Resources/falconctl"
 
 for required_tool in "${CURL}" "${PLUTIL}" "/usr/sbin/installer" "/usr/sbin/pkgutil" "/usr/bin/shasum"; do
     if [[ ! -x "${required_tool}" ]]; then
